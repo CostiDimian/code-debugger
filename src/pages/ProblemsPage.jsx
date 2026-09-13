@@ -1,69 +1,80 @@
-import { useState, useEffect, useRef } from "react";
-import { getProblems, generateNewProblem, deleteProblem, DIFFICULTIES } from "../utils/storage";
-import { PROBLEM_TYPES } from "../utils/categories";
-import { PBINFO_CATEGORIES } from "../utils/categories";
+import { useState, useEffect, useRef, useMemo } from "react";
+import { getProblems, deleteProblem } from "../utils/storage";
+import { PROBLEM_TYPES, CF_CATEGORIES, KN_DIFFICULTIES } from "../utils/categories";
+import { loadCatalog, pickRandomProblem, sabotageProblem, ANY_CATEGORY } from "../utils/problemService";
 import "./ProblemsPage.css";
 
 const DIFF_ORDER = ["easy", "medium", "hard"];
+const CATEGORY_BY_ID = Object.fromEntries(CF_CATEGORIES.map(c => [c.id, c]));
+const ANY_OPTION = { id: ANY_CATEGORY, name: "Orice categorie", icon: "🎲", description: "O problemă aleatorie din tot catalogul" };
+const CATEGORY_OPTIONS = [ANY_OPTION, ...CF_CATEGORIES];
 
 export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey }) {
-  const [problems, setProblems] = useState([]);
-  const [generating, setGenerating] = useState(false);
-  const [genError, setGenError] = useState("");
-  const [selectedCategory, setSelectedCategory] = useState(PBINFO_CATEGORIES[0].id);
-  const [selectedDifficulty, setSelectedDifficulty] = useState("easy");
-  const [selectedType, setSelectedType] = useState("debug");
+  const [problems, setProblems]                   = useState([]);
+  const [generating, setGenerating]               = useState(false);
+  const [genError, setGenError]                   = useState("");
+  const [genStatus, setGenStatus]                 = useState("");
+  const [selectedCategory, setSelectedCategory]   = useState(ANY_CATEGORY);
+  const [selectedDifficulty, setSelectedDifficulty] = useState("medium");
+  const [selectedType, setSelectedType]           = useState("debug");
+  const [selectedProblemId, setSelectedProblemId] = useState("random");
   const [showCategoryPicker, setShowCategoryPicker] = useState(false);
-  const [genStatus, setGenStatus] = useState("");
+
   const dropdownRef = useRef(null);
+  const [catalog, setCatalog]           = useState(null);
+  const [catalogError, setCatalogError] = useState("");
+
+  useEffect(() => { setProblems(getProblems()); }, []);
+  useEffect(() => { loadCatalog().then(setCatalog, e => setCatalogError(e.message)); }, []);
 
   useEffect(() => {
-    setProblems(getProblems());
-  }, []);
-
-  useEffect(() => {
-    const handler = (e) => {
-      if (dropdownRef.current && !dropdownRef.current.contains(e.target)) {
+    const handler = e => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target))
         setShowCategoryPicker(false);
-      }
     };
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, []);
 
+  useEffect(() => { setSelectedProblemId("random"); }, [selectedCategory]);
+
   const refresh = () => setProblems(getProblems());
 
+  const catalogInCategory = useMemo(() => {
+    if (!catalog) return [];
+    return selectedCategory === ANY_CATEGORY ? catalog : catalog.filter(p => p.category === selectedCategory);
+  }, [catalog, selectedCategory]);
+
+  const countFor = id => !catalog ? 0 : id === ANY_CATEGORY ? catalog.length : catalog.filter(p => p.category === id).length;
+
+  // ─── Generate ──────────────────────────────────────────────────────────────
   const handleGenerate = async () => {
-    if (!geminiKey || !geminiKey.trim()) {
-      setGenError("⚠ Adaugă un token Gemini în Settings (butonul ⚙ din dreapta sus).");
-      return;
-    }
+    if (!geminiKey) { setGenError("Adaugă token Gemini în Settings — necesar pentru sabotaj."); return; }
     setGenerating(true);
     setGenError("");
     setShowCategoryPicker(false);
-    setGenStatus("Se pregătește...");
+
     try {
-      const cat = PBINFO_CATEGORIES.find(c => c.id === selectedCategory);
-      const existing = getProblems().map(p => p.title);
-      await generateNewProblem(geminiKey, cat, selectedDifficulty, selectedType, existing, setGenStatus);
+      const catalogProblem = selectedProblemId === "random"
+        ? pickRandomProblem(catalog, selectedCategory)
+        : catalogInCategory.find(p => p.id === selectedProblemId) || pickRandomProblem(catalog, selectedCategory);
+
+      await sabotageProblem(catalogProblem, selectedType, selectedDifficulty, geminiKey, setGenStatus);
       setProblems(getProblems());
       setGenStatus("");
     } catch (e) {
       setGenError(e.message);
       setGenStatus("");
     }
+
     setGenerating(false);
   };
 
-  const handleDelete = (id) => {
-    if (window.confirm("Ștergi această problemă?")) {
-      deleteProblem(id);
-      refresh();
-    }
+  const handleDelete = id => {
+    if (window.confirm("Ștergi această problemă?")) { deleteProblem(id); refresh(); }
   };
 
-  const cat = PBINFO_CATEGORIES.find(c => c.id === selectedCategory);
-  const diff = DIFFICULTIES[selectedDifficulty];
+  const cat = CATEGORY_OPTIONS.find(c => c.id === selectedCategory);
 
   return (
     <div className="problems-page">
@@ -85,57 +96,87 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
       </header>
 
       <div className="problems-content">
-        {/* Generate Panel */}
+
+        {/* ── Generate Panel ── */}
         <div className="gen-panel">
           <div className="gen-panel-inner">
             <div className="gen-panel-title">
               <span className="gen-icon">⚡</span>
-              Generează Problemă Nouă
+              Problemă reală (arhivă locală)
             </div>
             <p className="gen-desc">
-              Alege categoria și dificultatea. Se face <strong>un singur request</strong> care generează
-              cerința, sursa corectă și bug-urile — totul dintr-o dată.
+              Alege dificultatea sabotajului și tipul de exercițiu — categoria e opțională. Enunțurile vin de pe{" "}
+              <a href="https://infoarena.ro/arhiva" target="_blank" rel="noreferrer"
+                 style={{ color: "var(--accent)", textDecoration: "underline" }}>
+                infoarena.ro
+              </a>{" "}
+              (CC BY-NC 2.5), iar soluția corectă e verificată pe compilator real. Gemini doar sabotează sursa corectă.
             </p>
+
+            {catalogError && <div className="gen-error">Nu am putut încărca catalogul: {catalogError}</div>}
+            {catalog && catalog.length === 0 && (
+              <div className="gen-error">
+                Catalogul local e gol. Rulează <code className="settings-code">python main.py</code> pentru a importa probleme reale de pe infoarena.ro.
+              </div>
+            )}
 
             {/* Row 1: Category */}
             <div className="gen-row">
               <div className="gen-row-label">Categorie</div>
               <div className="cat-dropdown-wrapper" ref={dropdownRef}>
-                <div
-                  className="category-select"
-                  onClick={() => setShowCategoryPicker(!showCategoryPicker)}
-                >
+                <div className="category-select" onClick={() => setShowCategoryPicker(!showCategoryPicker)}>
                   <span className="cat-icon">{cat?.icon}</span>
                   <span className="cat-name">{cat?.name}</span>
                   <span className="cat-arrow">{showCategoryPicker ? "▲" : "▼"}</span>
                 </div>
-
                 {showCategoryPicker && (
                   <div className="category-dropdown">
-                    {PBINFO_CATEGORIES.map(c => (
-                      <button
-                        key={c.id}
-                        className={"cat-option" + (c.id === selectedCategory ? " active" : "")}
-                        onClick={() => { setSelectedCategory(c.id); setShowCategoryPicker(false); }}
-                      >
-                        <span className="cat-opt-icon">{c.icon}</span>
-                        <div>
-                          <div className="cat-opt-name">{c.name}</div>
-                          <div className="cat-opt-desc">{c.description}</div>
-                        </div>
-                      </button>
-                    ))}
+                    {CATEGORY_OPTIONS.map(c => {
+                      const count = countFor(c.id);
+                      return (
+                        <button
+                          key={c.id}
+                          className={"cat-option" + (c.id === selectedCategory ? " active" : "")}
+                          onClick={() => { setSelectedCategory(c.id); setShowCategoryPicker(false); }}
+                          disabled={count === 0}
+                        >
+                          <span className="cat-opt-icon">{c.icon}</span>
+                          <div>
+                            <div className="cat-opt-name">{c.name} <span style={{ color: "var(--text3)", fontWeight: 400 }}>({count})</span></div>
+                            <div className="cat-opt-desc">{c.description}</div>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Row 2: Difficulty pills */}
+            {/* Row 2: specific problem (optional) */}
             <div className="gen-row">
-              <div className="gen-row-label">Dificultate</div>
+              <div className="gen-row-label">Problemă</div>
+              <select
+                className="problem-select"
+                value={selectedProblemId}
+                onChange={e => setSelectedProblemId(e.target.value)}
+                disabled={generating}
+              >
+                <option value="random">
+                  {!catalog ? "Se încarcă catalogul…" : selectedCategory === ANY_CATEGORY ? "🎲 Aleatoriu" : "🎲 Aleatoriu din categorie"}
+                </option>
+                {catalogInCategory.map(p => (
+                  <option key={p.id} value={p.id}>{p.title}</option>
+                ))}
+              </select>
+            </div>
+
+            {/* Row 3: Difficulty */}
+            <div className="gen-row">
+              <div className="gen-row-label">Dificultate sabotaj</div>
               <div className="diff-pills">
                 {DIFF_ORDER.map(id => {
-                  const d = DIFFICULTIES[id];
+                  const d = KN_DIFFICULTIES[id];
                   return (
                     <button
                       key={id}
@@ -154,9 +195,9 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
               </div>
             </div>
 
-            {/* Row 3: Problem type */}
+            {/* Row 4: Problem type */}
             <div className="gen-row">
-              <div className="gen-row-label">Tip Problemă</div>
+              <div className="gen-row-label">Tip Challenge</div>
               <div className="type-pills">
                 {PROBLEM_TYPES.map(pt => (
                   <button
@@ -176,40 +217,41 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
               </div>
             </div>
 
-            {/* Selected summary + Generate button */}
+            {/* Footer */}
             <div className="gen-footer-row">
               <div className="gen-summary">
-                <span className="gen-summary-item">
-                  {cat?.icon} {cat?.name}
-                </span>
+                <span className="gen-summary-item">{cat?.icon} {cat?.name}</span>
                 <span className="gen-summary-sep">·</span>
                 <span className={"gen-summary-diff diff-" + selectedDifficulty}>
-                  {diff?.icon} {diff?.label}
+                  {KN_DIFFICULTIES[selectedDifficulty]?.icon} {KN_DIFFICULTIES[selectedDifficulty]?.description}
                 </span>
-                <span className="gen-summary-sep">·</span>
-                <span className="gen-summary-note">{diff?.taskCount} taskuri · {diff?.codeLines} linii</span>
+                {!geminiKey && (
+                  <>
+                    <span className="gen-summary-sep">·</span>
+                    <span style={{ color: "var(--yellow)", fontFamily: "var(--mono)", fontSize: 11 }}>
+                      ⚠ Fără Gemini — sabotajul nu poate rula
+                    </span>
+                  </>
+                )}
               </div>
-
               <button
-                className="btn btn-primary"
+                className="btn btn-primary gen-submit"
                 onClick={handleGenerate}
-                disabled={generating}
+                disabled={generating || catalogInCategory.length === 0}
               >
                 {generating ? (
-                  <><span className="spinner" style={{width:14,height:14,flexShrink:0}} /> {genStatus || "Se generează..."}</>
+                  <><span className="spinner" style={{ width: 14, height: 14, flexShrink: 0 }} /> {genStatus || "Se încarcă..."}</>
                 ) : (
                   <><span>⚡</span> Generează</>
                 )}
               </button>
             </div>
 
-            {genError && (
-              <div className="gen-error">{genError}</div>
-            )}
+            {genError && <div className="gen-error">{genError}</div>}
           </div>
         </div>
 
-        {/* Problems List */}
+        {/* ── Problems List ── */}
         {problems.length === 0 ? (
           <div className="problems-empty">
             <div className="empty-icon">{"{ }"}</div>
@@ -225,25 +267,46 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
                   <div>
                     <div className="problem-card-title">{p.title}</div>
                     <div className="problem-card-meta">
-                      <span className="meta-cat">{p.category}</span>
+                      {CATEGORY_BY_ID[p.category] && (
+                        <span className="meta-cat">
+                          {CATEGORY_BY_ID[p.category].icon} {CATEGORY_BY_ID[p.category].name}
+                        </span>
+                      )}
+                      {p.sourceUrl && (
+                        <a
+                          href={p.sourceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="meta-cf-link"
+                          onClick={e => e.stopPropagation()}
+                        >
+                          🔗 sursă
+                        </a>
+                      )}
+
                       {p.difficulty && (
                         <>
                           <span className="meta-sep">·</span>
                           <span className={"meta-diff diff-" + p.difficulty}>
-                            {DIFFICULTIES[p.difficulty]?.icon} {DIFFICULTIES[p.difficulty]?.label}
+                            {KN_DIFFICULTIES[p.difficulty]?.icon} {KN_DIFFICULTIES[p.difficulty]?.label}
                           </span>
                         </>
                       )}
+
                       {p.problemType && (
                         <>
                           <span className="meta-sep">·</span>
                           <span className="meta-type">
-                            {{"debug":"🐛","complete":"✏️","rewrite_lib":"📦"}[p.problemType]} {{"debug":"Debug","complete":"Completează","rewrite_lib":"Lib"}[p.problemType]}
+                            {{ debug: "🐛", complete: "✏️", rewrite_lib: "📦" }[p.problemType]}{" "}
+                            {{ debug: "Debug", complete: "Completează", rewrite_lib: "Lib" }[p.problemType]}
                           </span>
                         </>
                       )}
+
                       <span className="meta-sep">·</span>
-                      <span className="meta-date">{new Date(p.createdAt).toLocaleDateString("ro-RO")}</span>
+                      <span className="meta-date">
+                        {new Date(p.createdAt).toLocaleDateString("ro-RO")}
+                      </span>
                       <span className="meta-sep">·</span>
                       <span className={"meta-status " + (p.solved ? "solved" : "unsolved")}>
                         {p.solved ? "✓ Rezolvată" : "○ Nerezolvată"}

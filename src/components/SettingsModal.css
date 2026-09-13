@@ -310,6 +310,20 @@
 .j0-ok  { background: rgba(0,255,136,0.08); color: var(--green); border: 1px solid rgba(0,255,136,0.25); }
 .j0-err { background: rgba(255,51,102,0.08); color: var(--red);  border: 1px solid rgba(255,51,102,0.25); }
 
+/* iOS zooms into focused fields under 16px (kept here, not in App.css: this
+   sheet loads later and would win the tie). */
+@media (pointer: coarse) {
+  .settings-input { font-size: 16px; }
+}
+
+/* ─── Phones: bottom sheet ───────────────────────────────────────────────── */
+@media (max-width: 560px) {
+  .modal-overlay { padding: 0; align-items: flex-end; }
+  .modal { max-width: none; max-height: 92dvh; border-radius: var(--radius2) var(--radius2) 0 0; }
+  .modal-header, .modal-body, .modal-footer { padding-left: 16px; padding-right: 16px; }
+  .modal-tab { flex: 1; padding: 12px 8px; }
+}
+
 /* ─── Pre block pentru docker commands ──────────────────────────────────────── */
 .settings-pre {
   background: var(--bg);

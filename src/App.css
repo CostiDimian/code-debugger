@@ -162,3 +162,11 @@ html, body, #root {
   border-radius: 50%;
   animation: spin 0.7s linear infinite;
 }
+
+/* Touch screens: finger-sized tap targets, and ≥16px text in form fields —
+   iOS Safari zooms the whole page into any focused field smaller than that. */
+@media (pointer: coarse) {
+  .btn { min-height: 42px; justify-content: center; }
+  .btn-sm { min-height: 36px; padding: 8px 14px; }
+  input, select, textarea { font-size: 16px; }
+}

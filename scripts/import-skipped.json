@@ -1,0 +1,6 @@
+{
+  "cmmdc": "enunț: Nu am putut extrage enunțul pentru \"cmmdc\"",
+  "biti": "acceptă mai multe răspunsuri corecte (ar necesita checker)",
+  "perm": "niciun exemplu utilizabil în enunț",
+  "copaci": "nicio soluție verificată în 4 încercări (ultima: forța brută, pe exemplele din enunț: test \"13 3 1 6 3 9 2 8 4 9 6 9 9 8 9 6 5 5 8 4\" → aștept \"21\", primit \"27\")"
+}
