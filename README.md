@@ -9,7 +9,7 @@
 ![Gemini](https://img.shields.io/badge/Sabotage-Gemini-8E75B2?style=flat-square&logo=googlegemini&logoColor=white)
 ![Judge0](https://img.shields.io/badge/Judge-Judge0%20%C2%B7%20GCC-00C46A?style=flat-square)
 
-[Features](#features) · [Screenshots](#screenshots) · [Getting started](#getting-started) · [How it works](#how-it-works) · [Importing problems](#importing-problems)
+[Live app](https://code-debugger.costidimian.me) · [Features](#features) · [Screenshots](#screenshots) · [Getting started](#getting-started) · [How it works](#how-it-works) · [Importing problems](#importing-problems)
 
 <img src=".github/assets/landing.png" alt="Code Debugger landing page" width="100%">
 
@@ -78,7 +78,7 @@ npm install
 npm run dev
 ```
 
-1. Open <http://localhost:5173/code-debugger/>.
+1. Open <http://localhost:5173/>.
 2. Open **Settings**, paste your Gemini API key and save.
 3. Select **Start Debugging**, configure a challenge and press **Generează** (Generate).
 
