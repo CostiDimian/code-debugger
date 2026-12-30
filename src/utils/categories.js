@@ -68,7 +68,7 @@ export const CF_CATEGORIES = [
 ];
 
 // Alias so old imports (PBINFO_CATEGORIES) don't break
-export { CF_CATEGORIES as PBINFO_CATEGORIES, CF_CATEGORIES as KN_CATEGORIES };
+export { CF_CATEGORIES as PBINFO_CATEGORIES, CF_CATEGORIES as KN_CATEGORIES, CF_CATEGORIES as CATEGORIES };
 
 // ─── Difficulty levels — controlează intensitatea sabotajului (nu problema aleasă) ─
 export const KN_DIFFICULTIES = {
@@ -76,19 +76,16 @@ export const KN_DIFFICULTIES = {
     id: "easy",
     label: "Ușor",
     icon: "🟢",
-    description: "2-4 bug-uri simple",
   },
   medium: {
     id: "medium",
     label: "Mediu",
     icon: "🟡",
-    description: "4-6 bug-uri, sintaxă + logică",
   },
   hard: {
     id: "hard",
     label: "Greu",
     icon: "🔴",
-    description: "8+ bug-uri, logică complexă",
   },
 };
 
@@ -102,6 +99,7 @@ export const PROBLEM_TYPES = [
     label: "Debug",
     icon: "🐛",
     description: "Găsește și repară bug-urile din sursă",
+    amount: { easy: "2-4 bug-uri simple", medium: "4-6 bug-uri, sintaxă + logică", hard: "8+ bug-uri, logică complexă" },
     tag: "BUG HUNT",
     tagColor: "red",
   },
@@ -110,6 +108,7 @@ export const PROBLEM_TYPES = [
     label: "Completează",
     icon: "✏️",
     description: "Completează părțile lipsă marcate cu // TODO",
+    amount: { easy: "2-3 secțiuni scurte lipsă", medium: "4-5 secțiuni cheie lipsă", hard: "5+ secțiuni, inclusiv nucleul" },
     tag: "FILL IN",
     tagColor: "yellow",
   },
@@ -117,7 +116,8 @@ export const PROBLEM_TYPES = [
     id: "rewrite_lib",
     label: "Reimplementează",
     icon: "📦",
-    description: "Reimplementează funcții de librărie cu pointeri",
+    description: "Reimplementează structuri STL cu pointeri",
+    amount: { easy: "1-2 funcții de rescris", medium: "2-3 funcții de rescris", hard: "3-4 funcții, cu structuri" },
     tag: "LIBRARY",
     tagColor: "purple",
   },

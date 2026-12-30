@@ -52,22 +52,27 @@ import * as cheerio from "cheerio";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CF_CATEGORIES } from "../src/utils/categories.js";
+import { CATEGORIES } from "../src/utils/categories.js";
+import { repairLineBreaks } from "../src/utils/cpp.js";
+import { JudgeError, normalizeOutput, outputsMatch, runProgram } from "../src/utils/judge0.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const OUT_FILE = path.join(__dirname, "..", "src", "data", "problems.json");
 const SKIP_FILE = path.join(__dirname, "import-skipped.json");
 
 const BASE = "https://infoarena.ro";
-const UA = { "User-Agent": "CodeDebugger/1.0 (educational tool; https://github.com/anthropics)" };
+const UA = { "User-Agent": "problem-importer/1.0 (educational, non-commercial)" };
+
+// .env is optional; variables already set in the shell win.
+const ENV_FILE = path.join(__dirname, "..", ".env");
+if (fs.existsSync(ENV_FILE)) process.loadEnvFile?.(ENV_FILE);
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 // gemini-2.5-flash is capped at 20 requests/day on the free tier — far too
 // low for a batch import of dozens of problems (each needing 1+ calls, plus
 // retries). gemini-3.1-flash-lite has a 500 RPD free-tier quota instead.
 const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.1-flash-lite";
-const JUDGE0_HOST = process.env.JUDGE0_HOST || "https://ce.judge0.com";
-const JUDGE0_KEY = process.env.JUDGE0_KEY || "";
+const JUDGE0 = { host: process.env.JUDGE0_HOST, key: process.env.JUDGE0_KEY };
 
 const MAX_TESTS_PER_PROBLEM = 10; // how many grader_test*.in files to look at
 const MAX_TEST_CHARS = 4000;      // skip tests bigger than this (performance/stress tests, not for this app)
@@ -448,7 +453,7 @@ class QuotaError extends Error {}
 
 async function callGemini(prompt, { schema, temp = 0.3, maxTokens = 4096 } = {}) {
   if (!GEMINI_API_KEY) throw new Error("Setează GEMINI_API_KEY în mediu.");
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
   const generationConfig = { temperature: temp, maxOutputTokens: maxTokens };
   if (schema) {
     generationConfig.responseMimeType = "application/json";
@@ -462,13 +467,13 @@ async function callGemini(prompt, { schema, temp = 0.3, maxTokens = 4096 } = {})
   for (let attempt = 0; attempt < 3; attempt++) {
     const r = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: prompt }] }], generationConfig }),
     });
     if (r.ok) {
       rateLimited = false;
       const d = await r.json();
-      const t = d.candidates?.[0]?.content?.parts?.[0]?.text || "";
+      const t = (d.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
       if (t) return t;
     } else if (r.status === 429) {
       rateLimited = true;
@@ -508,63 +513,28 @@ Răspunde STRICT în formatul JSON cerut.`;
   const raw = await callGemini(prompt, { schema: CODE_SCHEMA, temp: 0.2, maxTokens: 8192 });
   const parsed = JSON.parse(raw);
   if (!parsed.code || !parsed.code.includes("#include")) throw new Error("Gemini nu a returnat cod C++ valid.");
-  return fixIncludeLineBreaks(parsed.code);
-}
-
-// Defensive repair: the preprocessor requires each #include directive to end
-// at a real newline. Some models occasionally emit "#include <x> using namespace..."
-// on one line, which GCC rejects outright ("extra tokens at end of #include
-// directive" + "undefined reference to main"). Same issue for a same-line
-// "// comment }" — the // swallows everything to end of line, including the
-// closing brace. Both are always safe to fix: a newline is never wrong here.
-function fixIncludeLineBreaks(code) {
-  let fixed = code.replace(/(#include\s*[<"][^>"\n]+[>"])[ \t]*(?=\S)/g, "$1\n");
-  fixed = fixed.replace(/(\/\/[^\n]*?)\}/g, "$1\n}");
-  return fixed;
+  return repairLineBreaks(parsed.code);
 }
 
 // ─── Judge0 (Node-side) ─────────────────────────────────────────────────────
 
-function j0Config() {
-  return {
-    url: JUDGE0_KEY
-      ? "https://judge0-ce.p.rapidapi.com/submissions?base64_encoded=false&wait=true"
-      : `${JUDGE0_HOST}/submissions?base64_encoded=false&wait=true`,
-    headers: {
-      "Content-Type": "application/json",
-      ...(JUDGE0_KEY ? { "X-RapidAPI-Key": JUDGE0_KEY, "X-RapidAPI-Host": "judge0-ce.p.rapidapi.com" } : {}),
-    },
-  };
-}
-
-function normOut(s) {
-  return (s || "").split("\n").map((l) => l.trimEnd()).join("\n").trim();
-}
-
+// JudgeError (outage, rate limit, judge fault) propagates: it says nothing
+// about the solution, so it must not count as a failed attempt.
 async function judge0Run(code, input) {
-  const cfg = j0Config();
-  const resp = await fetch(cfg.url, {
-    method: "POST",
-    headers: cfg.headers,
-    body: JSON.stringify({ language_id: 54, source_code: code, stdin: input ?? "", cpu_time_limit: 5, memory_limit: 262144 }),
-  });
-  if (!resp.ok) throw new Error(`Judge0 HTTP ${resp.status}`);
-  const d = await resp.json();
-  const sid = d.status?.id;
-  if (sid === 6) return { ok: false, error: "eroare compilare: " + (d.compile_output || "").trim() };
-  if (sid === 5) return { ok: false, error: "time limit exceeded" };
-  if (sid >= 7) return { ok: false, error: "runtime error: " + (d.stderr || "").trim() };
-  return { ok: true, output: d.stdout || "" };
+  const r = await runProgram(JUDGE0, code, input);
+  if (r.verdict === "OK") return { ok: true, output: r.output };
+  const label = { CE: "eroare compilare", TLE: "time limit exceeded", RE: "runtime error" }[r.verdict];
+  return { ok: false, error: r.error ? `${label}: ${r.error}` : label };
 }
 
-async function verifyOnJudge0(code, tests) {
+async function verifyOnJudge0(code, tests, checker) {
   for (const t of tests) {
     const res = await judge0Run(code, t.input);
     if (!res.ok) return { ok: false, reason: `test "${t.input.slice(0, 40).replace(/\n/g, " ")}" → ${res.error}` };
-    if (normOut(res.output) !== normOut(t.expected)) {
+    if (!outputsMatch(res.output, t.expected, checker)) {
       return {
         ok: false,
-        reason: `test "${t.input.slice(0, 40).replace(/\n/g, " ")}" → aștept "${normOut(t.expected).slice(0, 60)}", primit "${normOut(res.output).slice(0, 60)}"`,
+        reason: `test "${t.input.slice(0, 40).replace(/\n/g, " ")}" → aștept "${normalizeOutput(t.expected).slice(0, 60)}", primit "${normalizeOutput(res.output).slice(0, 60)}"`,
       };
     }
     await sleep(300); // public Judge0 instance — be gentle
@@ -578,6 +548,11 @@ async function verifyOnJudge0(code, tests) {
 // solutii se poate afisa oricare") need a custom checker; an exact-diff judge
 // would mark a correct but different answer as wrong.
 const MULTI_ANSWER_RE = /mai multe solu[tțţ]ii|oricare dintre solu[tțţ]ii/i;
+
+// "Pot fi afișate în orice ordine": one answer, listed in any order. The app's
+// "unordered" checker handles that.
+const ANY_ORDER_RE = /(?:orice|oricare)\s+ordine/i;
+const checkerFor = (meta) => (ANY_ORDER_RE.test(meta.outputSpec) ? { checker: "unordered" } : {});
 
 async function buildProblem(category, slug, difficulty) {
   console.log(`[${category}/${slug}] scraping infoarena...`);
@@ -606,7 +581,7 @@ async function buildProblem(category, slug, difficulty) {
     }
 
     console.log(`[${category}/${slug}] verific soluția pe Judge0 (încercarea ${attempt}/${MAX_GEN_ATTEMPTS})...`);
-    const verdict = await verifyOnJudge0(code, tests);
+    const verdict = await verifyOnJudge0(code, tests, checkerFor(meta).checker);
     if (verdict.ok) {
       console.log(`[${category}/${slug}] ✓ verificată pe toate cele ${tests.length} teste reale.`);
       return {
@@ -621,6 +596,7 @@ async function buildProblem(category, slug, difficulty) {
         examples: meta.examples,
         tests: tests.map((t) => ({ ...t, verifiedByCompiler: true })),
         correct_code: code,
+        ...checkerFor(meta),
         verification: "grader",
         sourceUrl: meta.sourceUrl,
         sourceLicense: "CC BY-NC 2.5 — infoarena.ro",
@@ -637,16 +613,21 @@ async function buildProblem(category, slug, difficulty) {
 
 // ─── Full archive (--source=arhiva) ─────────────────────────────────────────
 
-const ARCHIVE_CATEGORY_IDS = CF_CATEGORIES.map((c) => c.id);
-const CATEGORY_GUIDE = CF_CATEGORIES.map((c) => `- ${c.id}: ${c.name} (${c.description})`).join("\n");
+const ARCHIVE_CATEGORY_IDS = CATEGORIES.map((c) => c.id);
+const CATEGORY_GUIDE = CATEGORIES.map((c) => `- ${c.id}: ${c.name} (${c.description})`).join("\n");
 
-function loadSkipped() {
+// A missing file is an empty start. An unreadable one stops the run: treating
+// it as empty would overwrite the whole catalog with this run's few problems.
+function readJson(file, fallback) {
+  if (!fs.existsSync(file)) return fallback;
   try {
-    return JSON.parse(fs.readFileSync(SKIP_FILE, "utf8"));
-  } catch {
-    return {};
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    throw new Error(`${path.relative(process.cwd(), file)} nu e JSON valid (${e.message}). Repară-l sau restaurează-l din git înainte de import.`);
   }
 }
+
+const loadSkipped = () => readJson(SKIP_FILE, {});
 
 function saveSkipped(skipped) {
   fs.writeFileSync(SKIP_FILE, JSON.stringify(skipped, null, 2), "utf8");
@@ -734,8 +715,8 @@ Stil de concurs: #include <bits/stdc++.h>, using namespace std;. Cod indentat, i
   return {
     category: ARCHIVE_CATEGORY_IDS.includes(parsed.category) ? parsed.category : "diverse",
     difficulty: ["easy", "medium", "hard"].includes(parsed.difficulty) ? parsed.difficulty : "medium",
-    code: fixIncludeLineBreaks(parsed.code),
-    bruteCode: fixIncludeLineBreaks(parsed.brute_code),
+    code: repairLineBreaks(parsed.code),
+    bruteCode: repairLineBreaks(parsed.brute_code),
     extraInputs: (parsed.extra_inputs || []).map((s) => String(s).trim()).filter(Boolean),
   };
 }
@@ -743,20 +724,20 @@ Stil de concurs: #include <bits/stdc++.h>, using namespace std;. Cod indentat, i
 // Runs both programs on each extra input. The brute force failing (TLE, crash,
 // no output) just drops that input — it only has to handle small cases — but
 // the real solution crashing or disagreeing with it fails the attempt.
-async function crossCheck(code, bruteCode, inputs) {
+async function crossCheck(code, bruteCode, inputs, checker) {
   const agreed = [];
   const unique = [...new Set(inputs)].filter((s) => s.length <= MAX_TEST_CHARS).slice(0, MAX_EXTRA_INPUTS);
   for (const input of unique) {
     const brute = await judge0Run(bruteCode, input);
     await sleep(300);
-    const expected = brute.ok ? normOut(brute.output) : "";
+    const expected = brute.ok ? normalizeOutput(brute.output) : "";
     if (!expected) continue;
     const main = await judge0Run(code, input);
     await sleep(300);
     const shown = input.slice(0, 40).replace(/\n/g, " ");
     if (!main.ok) return { ok: false, reason: `input suplimentar "${shown}" → soluția: ${main.error}` };
-    const got = normOut(main.output);
-    if (got !== expected) {
+    const got = normalizeOutput(main.output);
+    if (!outputsMatch(got, expected, checker)) {
       return { ok: false, reason: `input suplimentar "${shown}" → soluția dă "${got.slice(0, 60)}", forța brută dă "${expected.slice(0, 60)}"` };
     }
     if (got.length <= MAX_TEST_CHARS) agreed.push({ input, expected: got });
@@ -799,19 +780,19 @@ async function buildArchiveProblem(slug) {
     reachedVerification = true;
     console.log(`${tag} verific pe Judge0 (încercarea ${attempt}/${MAX_GEN_ATTEMPTS}, Gemini zice: ${gen.category}/${gen.difficulty})...`);
 
-    let verdict = await verifyOnJudge0(gen.code, exampleTests);
+    let verdict = await verifyOnJudge0(gen.code, exampleTests, checkerFor(meta).checker);
     if (!verdict.ok) {
       feedback = `soluția principală, pe exemplele din enunț: ${verdict.reason}`;
       console.warn(`${tag} eșuat: ${feedback}`);
       continue;
     }
-    verdict = await verifyOnJudge0(gen.bruteCode, exampleTests);
+    verdict = await verifyOnJudge0(gen.bruteCode, exampleTests, checkerFor(meta).checker);
     if (!verdict.ok) {
       feedback = `forța brută, pe exemplele din enunț: ${verdict.reason}`;
       console.warn(`${tag} eșuat: ${feedback}`);
       continue;
     }
-    const cross = await crossCheck(gen.code, gen.bruteCode, gen.extraInputs);
+    const cross = await crossCheck(gen.code, gen.bruteCode, gen.extraInputs, checkerFor(meta).checker);
     if (!cross.ok) {
       feedback = cross.reason;
       console.warn(`${tag} eșuat: ${feedback}`);
@@ -840,6 +821,7 @@ async function buildArchiveProblem(slug) {
           ...cross.agreed.map((t) => ({ ...t, verifiedByCompiler: true, source: "crosscheck" })),
         ],
         correct_code: gen.code,
+        ...checkerFor(meta),
         verification: "examples+bruteforce",
         sourceUrl: meta.sourceUrl,
         sourceLicense: "CC BY-NC 2.5 — infoarena.ro",
@@ -854,7 +836,7 @@ async function buildArchiveProblem(slug) {
 async function importArchive(args, byId) {
   const force = !!args.force;
   const skipped = loadSkipped();
-  const limit = args.limit ? parseInt(args.limit, 10) : ARCHIVE_DEFAULT_LIMIT;
+  const limit = parseLimit(args.limit, ARCHIVE_DEFAULT_LIMIT);
   if (args.category || args.difficulty) {
     console.warn("--category/--difficulty sunt ignorate cu --source=arhiva: Gemini alege categoria și dificultatea fiecărei probleme.\n");
   }
@@ -895,6 +877,10 @@ async function importArchive(args, byId) {
         console.error(`\n${e.message} — probabil ai atins cota zilnică Gemini. Mă opresc aici; reia mai târziu.`);
         break;
       }
+      if (e instanceof JudgeError) {
+        console.error(`\n${e.message} Mă opresc aici; reia mai târziu.`);
+        break;
+      }
       console.error(`[arhiva/${slug}] EROARE: ${e.message}`);
       failed++;
     }
@@ -903,6 +889,13 @@ async function importArchive(args, byId) {
 
   console.log(`\nGata. Adăugate: ${added}, sărite: ${skippedNow}, erori: ${failed}.`);
   console.log(`Total probleme în ${path.relative(process.cwd(), OUT_FILE)}: ${byId.size}`);
+}
+
+function parseLimit(value, fallback) {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`--limit trebuie să fie un număr întreg pozitiv, nu "${value}".`);
+  return n;
 }
 
 function parseArgs() {
@@ -924,16 +917,9 @@ async function main() {
   const onlySlug = args.slug;
   const onlyDifficulty = args.difficulty;
   const force = !!args.force;
-  const limit = args.limit ? parseInt(args.limit, 10) : Infinity;
+  const limit = parseLimit(args.limit, Infinity);
 
-  let existing = [];
-  if (fs.existsSync(OUT_FILE)) {
-    try {
-      existing = JSON.parse(fs.readFileSync(OUT_FILE, "utf8"));
-    } catch {
-      existing = [];
-    }
-  }
+  const existing = readJson(OUT_FILE, []);
   const byId = new Map(existing.map((p) => [p.id, p]));
 
   const source = args.source || "edu";
@@ -945,16 +931,20 @@ async function main() {
 
   let jobs = [];
   if (onlySlug) {
-    // A specific, already-known slug — no need to look it up in CATEGORY_SLUGS.
-    if (!onlyCategory) {
-      console.error("--slug necesită și --category (ex: --category=graphs --slug=bfs), ca problema să fie etichetată corect în catalog.");
+    // Known slugs carry their own category and difficulty; flags override them.
+    const known = Object.keys(CATEGORY_SLUGS).find((c) => CATEGORY_SLUGS[c][onlySlug]);
+    const category = onlyCategory || known || byId.get(onlySlug)?.category;
+    if (!CATEGORIES.some((c) => c.id === category)) {
+      console.error(category
+        ? `Categorie necunoscută: "${category}".`
+        : `Nu știu categoria pentru "${onlySlug}". Adaug-o, de exemplu: --category=graphs --slug=${onlySlug}`);
       process.exit(1);
     }
     if (!force && byId.has(onlySlug)) {
       console.log(`"${onlySlug}" e deja importat — folosește --force ca să-l reimporți.`);
       return;
     }
-    jobs.push({ category: onlyCategory, slug: onlySlug, difficulty: onlyDifficulty || "medium" });
+    jobs.push({ category, slug: onlySlug, difficulty: onlyDifficulty || CATEGORY_SLUGS[known]?.[onlySlug] || "medium" });
   } else {
     const categories = onlyCategory ? [onlyCategory] : Object.keys(CATEGORY_SLUGS);
     for (const category of categories) {
@@ -990,11 +980,14 @@ async function main() {
         console.error(`\n${e.message} — probabil ai atins cota zilnică Gemini. Mă opresc aici; reia mai târziu.`);
         break;
       }
+      if (e instanceof JudgeError) {
+        console.error(`\n${e.message} Mă opresc aici; reia mai târziu.`);
+        break;
+      }
       console.error(`[${category}/${slug}] EROARE: ${e.message}`);
       failed++;
     }
-    fs.mkdirSync(path.dirname(OUT_FILE), { recursive: true });
-    fs.writeFileSync(OUT_FILE, JSON.stringify([...byId.values()], null, 2), "utf8");
+    writeCatalog(byId);
     await sleep(2000); // pace requests — gemini-3.1-flash-lite free tier is 15 RPM
   }
 
@@ -1009,7 +1002,7 @@ export {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((e) => {
-    console.error(e);
+    console.error(e.message);
     process.exit(1);
   });
 }

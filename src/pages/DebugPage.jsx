@@ -1,70 +1,20 @@
-import { useState, useEffect, useRef, useCallback, useMemo, memo } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, memo } from "react";
 import { updateProblem } from "../utils/storage";
-import { regenerateSabotage, generateHint } from "../utils/problemService";
+import { regenerateExercise, generateHint } from "../utils/problemService";
 import { runTests } from "../utils/runner";
-import { copyToClipboard } from "../utils/copy";
+import { tokenize } from "../utils/cpp";
+import { indent } from "../utils/editing";
+import { count } from "../utils/text";
+import { useCopy } from "../utils/useCopy";
 import CopyButton from "../components/CopyButton";
 import "./DebugPage.css";
 
 // ─── C++ Syntax Highlighter ───────────────────────────────────────────────────
-const KEYWORDS = new Set([
-  "int","long","short","char","float","double","bool","void","unsigned","signed",
-  "if","else","for","while","do","return","break","continue","switch","case","default",
-  "struct","class","public","private","protected","new","delete","nullptr","true","false",
-  "namespace","using","template","typename","const","static","auto","register",
-  "volatile","extern","inline","virtual","override","this","sizeof","typedef","enum",
-]);
-const STD_IDS = new Set([
-  "cout","cin","cerr","endl","string","vector","map","set","pair","queue","stack",
-  "deque","list","unordered_map","unordered_set","priority_queue","bitset","array",
-  "sort","reverse","find","min","max","swap","abs","sqrt","pow","ceil","floor",
-  "printf","scanf","main","ios_base","sync_with_stdio","tie","make_pair","push_back",
-  "pop_back","push","pop","top","front","back","size","empty","begin","end","insert",
-  "erase","count","lower_bound","upper_bound","fill","accumulate","memset","memcpy",
-]);
-const MULTI_OPS = ["<<",">>","<=",">=","==","!=","&&","||","++","--","->","::","+=","-=","*=","/=","%="];
-
-function esc(s) { return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
-
-function highlightLine(line) {
-  const out = []; let i = 0;
-  const push = (cls, raw) => { const e = esc(raw); out.push(cls ? `<span class="${cls}">${e}</span>` : e); };
-  while (i < line.length) {
-    const ch = line[i];
-    if (ch === " " || ch === "\t") { out.push(ch === "\t" ? "  " : " "); i++; continue; }
-    if (ch === "/" && line[i+1] === "/") { push("hl-cmt", line.slice(i)); break; }
-    if (ch === "/" && line[i+1] === "*") { const end = line.indexOf("*/", i+2); if (end !== -1) { push("hl-cmt", line.slice(i, end+2)); i = end+2; } else { push("hl-cmt", line.slice(i)); break; } continue; }
-    if (i === 0 && ch === "#") {
-      const sp = line.search(/\s/, 1); if (sp === -1) { push("hl-pp", line); break; }
-      push("hl-pp", line.slice(0, sp));
-      const rest = line.slice(sp), lt = rest.indexOf("<"), gt = rest.lastIndexOf(">"), q1 = rest.indexOf('"'), q2 = rest.lastIndexOf('"');
-      if (lt !== -1 && gt > lt) { push(null, rest.slice(0, lt)); push("hl-str", rest.slice(lt, gt+1)); push(null, rest.slice(gt+1)); }
-      else if (q1 !== -1 && q2 > q1) { push(null, rest.slice(0, q1)); push("hl-str", rest.slice(q1, q2+1)); push(null, rest.slice(q2+1)); }
-      else push(null, rest); break;
-    }
-    if (ch === '"') { let j=i+1; while(j<line.length){if(line[j]==='"'&&line[j-1]!=="\\"){j++;break;}j++;} push("hl-str",line.slice(i,j)); i=j; continue; }
-    if (ch === "'") { let j=i+1; while(j<line.length){if(line[j]==="'"&&line[j-1]!=="\\"){j++;break;}j++;} push("hl-str",line.slice(i,j)); i=j; continue; }
-    if (/\d/.test(ch) && (i===0||!/\w/.test(line[i-1]))) {
-      let j=i; if(line[i]==="0"&&(line[i+1]==="x"||line[i+1]==="X")){j+=2;while(j<line.length&&/[0-9a-fA-F]/.test(line[j]))j++;}else{while(j<line.length&&/[\d.eEfFuUlL]/.test(line[j]))j++;}
-      push("hl-num",line.slice(i,j)); i=j; continue;
-    }
-    if (/[a-zA-Z_]/.test(ch)) {
-      let j=i; while(j<line.length&&/\w/.test(line[j]))j++;
-      const w=line.slice(i,j); push(KEYWORDS.has(w)?"hl-kw":STD_IDS.has(w)?"hl-std":"hl-id",w); i=j; continue;
-    }
-    let matched=false;
-    for (const op of MULTI_OPS) { if(line.startsWith(op,i)){push("hl-op",op);i+=op.length;matched=true;break;} }
-    if (matched) continue;
-    push("hl-op", ch); i++;
-  }
-  return out.join("");
-}
-
-function highlightCpp(code) {
-  return code.split("\n").map(line =>
-    `<div class="hl-line">${highlightLine(line) || " "}</div>`
-  ).join("");
-}
+const Highlighted = memo(function Highlighted({ code }) {
+  return tokenize(code).map((t, i) =>
+    t.type === "ws" ? t.text : <span key={i} className={"hl-" + t.type}>{t.text}</span>
+  );
+});
 
 // ─── Verdicts ─────────────────────────────────────────────────────────────────
 const VERDICTS = {
@@ -173,42 +123,31 @@ const SavedTestRow = memo(function SavedTestRow({ t, i, revealed, onToggle }) {
 });
 
 // ─── Code Editor ──────────────────────────────────────────────────────────────
-const CodeEditor = memo(function CodeEditor({ code, onChange, onReset }) {
+const CodeEditor = memo(function CodeEditor({ code, onChange, onReset, readOnly }) {
   const textareaRef  = useRef(null);
   const highlightRef = useRef(null);
   const gutterRef    = useRef(null);
-  const [copyFeedback, setCopyFeedback] = useState("");
+  const leaving      = useRef(false); // Escape, then Tab, moves focus out of the editor
+  const [copyFeedback, copy] = useCopy();
   const lineCount = useMemo(() => code.split("\n").length, [code]);
 
   const syncScroll = useCallback(() => {
     const ta = textareaRef.current;
     if (!ta) return;
-    if (highlightRef.current) {
-      highlightRef.current.scrollTop  = ta.scrollTop;
-      highlightRef.current.scrollLeft = ta.scrollLeft;
-    }
-    if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
+    highlightRef.current.scrollTop  = ta.scrollTop;
+    highlightRef.current.scrollLeft = ta.scrollLeft;
+    gutterRef.current.scrollTop     = ta.scrollTop;
   }, []);
 
-  useEffect(() => {
-    if (highlightRef.current) highlightRef.current.innerHTML = highlightCpp(code);
-    syncScroll();
-  }, [code, syncScroll]);
+  useLayoutEffect(syncScroll, [code, syncScroll]);
 
-  const handleKeyDown = useCallback((e) => {
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const s = e.target.selectionStart, en = e.target.selectionEnd;
-      const next = code.slice(0, s) + "  " + code.slice(en);
-      onChange(next);
-      requestAnimationFrame(() => {
-        if (textareaRef.current) {
-          textareaRef.current.selectionStart = s + 2;
-          textareaRef.current.selectionEnd   = s + 2;
-        }
-      });
-    }
-  }, [code, onChange]);
+  const handleKeyDown = (e) => {
+    const wasLeaving = leaving.current;
+    leaving.current = e.key === "Escape" || (wasLeaving && e.key === "Shift");
+    if (e.key !== "Tab" || wasLeaving || readOnly || e.ctrlKey || e.metaKey || e.altKey) return;
+    e.preventDefault();
+    indent(e.currentTarget, e.shiftKey);
+  };
 
   return (
     <div className="editor-pane">
@@ -216,16 +155,16 @@ const CodeEditor = memo(function CodeEditor({ code, onChange, onReset }) {
         <div className="editor-header-left">
           <span className="editor-lang">C++</span>
           <span className="editor-filename">main.cpp</span>
-          <span className="editor-lines">{lineCount} linii</span>
+          <span className="editor-lines">{count(lineCount, "linie", "linii")}</span>
         </div>
         <div className="editor-header-right">
           <button
             className={"copy-btn" + (copyFeedback ? " copied" : "")}
-            onClick={() => copyToClipboard(code, setCopyFeedback)}
+            onClick={() => copy(code)}
           >
-            {copyFeedback ? "✓ Copiat" : "⎘ Copiază"}
+            {copyFeedback || "⎘ Copiază"}
           </button>
-          <button className="btn btn-ghost btn-sm" onClick={onReset} title="Revino la codul sabotat inițial">↺ Reset</button>
+          <button className="btn btn-ghost btn-sm" onClick={onReset} disabled={readOnly} title="Revino la codul sabotat inițial">↺ Reset</button>
         </div>
       </div>
       <div className="editor-wrapper">
@@ -233,7 +172,7 @@ const CodeEditor = memo(function CodeEditor({ code, onChange, onReset }) {
           {Array.from({ length: lineCount }, (_, i) => <div key={i}>{i + 1}</div>)}
         </div>
         <div className="editor-code">
-          <div className="hl-layer" ref={highlightRef} aria-hidden="true" />
+          <div className="hl-layer" ref={highlightRef} aria-hidden="true"><Highlighted code={code} />{"\n"}</div>
           <textarea
             ref={textareaRef}
             className="code-editor"
@@ -241,6 +180,10 @@ const CodeEditor = memo(function CodeEditor({ code, onChange, onReset }) {
             onChange={e => onChange(e.target.value)}
             onKeyDown={handleKeyDown}
             onScroll={syncScroll}
+            readOnly={readOnly}
+            aria-label="Codul C++. Apasă Escape și apoi Tab ca să ieși din editor."
+            autoComplete="off"
+            wrap="off"
             spellCheck={false}
             autoCapitalize="none"
             autoCorrect="off"
@@ -256,7 +199,7 @@ const TYPE_LABELS = { debug: "🐛 Debug", complete: "✏️ Completează", rewr
 
 export default function DebugPage({ problem: initialProblem, onBack, onSettings, geminiKey }) {
   const [problem, setProblem]           = useState(initialProblem);
-  const [code, setCode]                 = useState(initialProblem.buggyCode || "");
+  const [code, setCode]                 = useState(initialProblem.draft ?? initialProblem.buggyCode ?? "");
   const [results, setResults]           = useState(null);
   const [compileError, setCompileError] = useState("");
   const [running, setRunning]           = useState(false);
@@ -270,7 +213,8 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
   const [regenError, setRegenError]     = useState("");
   const [regenStatus, setRegenStatus]   = useState("");
   const [revealedTests, setRevealedTests] = useState({});
-  const runningRef = useRef(false);
+  const [unsaved, setUnsaved]           = useState(false);
+  const busyRef = useRef(false); // a run or a regeneration is in progress
   const testsPanelRef = useRef(null);
 
   // New verdicts replace the list — start reading from the summary at the top.
@@ -283,46 +227,77 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
 
   const showPanel = useCallback((tab) => { setActiveTab(tab); setMobileView(tab); }, []);
 
-  const handleRegenerate = useCallback(async () => {
-    if (!geminiKey) { setRegenError("Adaugă token Gemini în Settings."); return; }
-    setRegenerating(true); setRegenError(""); setResults(null); setCompileError("");
-    setRevealedTests({}); setHintsShown(0); setHint("");
+  const original = problem.buggyCode || problem.correctCode || "";
+  const edited   = code !== original;
+
+  // The draft is saved shortly after typing stops, and at once when the page
+  // is closed or left — a phone may never fire anything later than pagehide.
+  const pendingDraft = useRef(null);
+  const flushDraft = useCallback(() => {
+    if (pendingDraft.current === null) return;
+    const draft = pendingDraft.current;
+    pendingDraft.current = null;
     try {
-      const updated = await regenerateSabotage(geminiKey, problem, setRegenStatus);
+      updateProblem(initialProblem.id, { draft });
+      setUnsaved(false);
+    } catch { setUnsaved(true); }
+  }, [initialProblem.id]);
+  useEffect(() => {
+    window.addEventListener("pagehide", flushDraft);
+    return () => { window.removeEventListener("pagehide", flushDraft); flushDraft(); };
+  }, [flushDraft]);
+  useEffect(() => {
+    if (pendingDraft.current === null) return;
+    const timer = setTimeout(flushDraft, 500);
+    return () => clearTimeout(timer);
+  }, [code, flushDraft]);
+
+  const handleEdit = useCallback((next) => { pendingDraft.current = next; setCode(next); }, []);
+
+  const handleRegenerate = async () => {
+    if (!geminiKey) { setRegenError("Adaugă token Gemini în Settings."); return; }
+    if (busyRef.current) return;
+    if (edited && !window.confirm("Regenerezi problema? Codul scris de tine se pierde.")) return;
+    busyRef.current = true;
+    setRegenerating(true); setRegenError("");
+    try {
+      const updated = await regenerateExercise(problem, geminiKey, setRegenStatus);
+      pendingDraft.current = null;
       setProblem(updated);
-      setCode(updated.buggyCode || updated.correctCode || "");
+      setCode(updated.buggyCode);
+      setResults(null); setCompileError(""); setRunError("");
+      setRevealedTests({}); setHintsShown(0); setHint("");
+      showPanel("problem");
     } catch (e) { setRegenError(e.message); }
     setRegenStatus("");
     setRegenerating(false);
-  }, [geminiKey, problem]);
+    busyRef.current = false;
+  };
 
   const handleSubmit = useCallback(async () => {
-    if (runningRef.current) return;
-    runningRef.current = true;
+    if (busyRef.current) return;
+    busyRef.current = true;
     setRunning(true); setRunError(""); setCompileError(""); setResults(null);
     try {
-      const res = await runTests(problem, code, (tests) => {
-        updateProblem(problem.id, { tests });
-        setProblem(prev => ({ ...prev, tests }));
-      });
+      const { tests, results: res } = await runTests(problem, code);
+      const changes = { tests };
+      if (res.every(r => r.passed)) changes.solved = true;
       setResults(res);
+      setProblem(prev => ({ ...prev, ...changes }));
       showPanel("tests");
-      if (res.every(r => r.passed)) {
-        updateProblem(problem.id, { solved: true, solvedCode: code });
-        setProblem(prev => ({ ...prev, solved: true }));
-      }
+      if (changes.solved || tests !== problem.tests) updateProblem(problem.id, changes);
     } catch (e) {
       if (e.name === "CompileError") { setCompileError(e.output || "Eroare de compilare."); showPanel("tests"); }
-      else setRunError(e.message);
+      else setRunError(e.name === "QuotaExceededError" ? "Rezultatul nu s-a putut salva: browserul nu mai are spațiu." : e.message);
     }
-    runningRef.current = false;
+    busyRef.current = false;
     setRunning(false);
   }, [problem, code, showPanel]);
 
   // Ctrl/Cmd + Enter → Submit (except while the Settings modal is open)
   useEffect(() => {
     const onKey = (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.target.closest?.(".modal-overlay")) {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !document.querySelector(".modal-overlay")) {
         e.preventDefault();
         handleSubmit();
       }
@@ -340,7 +315,10 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
     setHintLoading(false);
   }, [geminiKey, problem, code]);
 
-  const handleReset = useCallback(() => setCode(problem.buggyCode || problem.correctCode || ""), [problem]);
+  const handleReset = () => {
+    if (!edited || !window.confirm("Revii la codul inițial? Codul scris de tine se pierde.")) return;
+    handleEdit(original);
+  };
 
   const storedHints = problem.hints || [];
   const isTask      = problem.problemType === "complete" || problem.problemType === "rewrite_lib";
@@ -358,6 +336,7 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
   let footerStatus;
   if (running) footerStatus = <span className="footer-hint">Se compilează și rulează pe Judge0…</span>;
   else if (runError) footerStatus = <div className="run-error">{runError}</div>;
+  else if (unsaved) footerStatus = <div className="run-error">Codul nu se mai salvează: browserul nu mai are spațiu.</div>;
   else if (compileError) footerStatus = <div className="run-summary fail">✗ Eroare de compilare — detalii în tab-ul Teste</div>;
   else if (results) footerStatus = (
     <div className={"run-summary " + (allPassed ? "pass" : "fail")}>
@@ -384,16 +363,16 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
             <button
               className="btn btn-ghost btn-sm"
               onClick={handleRegenerate}
-              disabled={regenerating}
+              disabled={regenerating || running}
               title="Generează alt sabotaj pentru aceeași problemă"
             >
               {regenerating
-                ? <><span className="spinner" style={{width:12,height:12,flexShrink:0}}/><span className="hdr-label"> {regenStatus || "Regenerare..."}</span></>
+                ? <><span className="spinner" style={{width:12,height:12,flexShrink:0}}/><span className="hdr-label"> {regenStatus || "Se pregătește"}…</span></>
                 : <>↺<span className="hdr-label"> Regenerează</span></>}
             </button>
           </div>
           {problem.solved && <span className="solved-badge">✓<span className="hdr-label"> Rezolvată</span></span>}
-          <button className="btn btn-ghost btn-sm" onClick={onSettings} title="Settings">⚙</button>
+          <button className="btn btn-ghost btn-sm" onClick={onSettings} title="Settings" aria-label="Settings">⚙</button>
         </div>
       </header>
 
@@ -514,7 +493,7 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
               ) : problem.tests?.length > 0 ? (
                 <div className="tests-list">
                   <div className="tests-info">
-                    {problem.tests.length} teste
+                    {count(problem.tests.length, "test", "teste")}
                     {problem.verification === "examples+bruteforce"
                       ? " (exemplele din enunț + cazuri verificate cu o soluție de control)"
                       : problem.sourceId ? " oficiale" : ""} — apasă Submit pentru evaluare pe Judge0
@@ -537,11 +516,11 @@ export default function DebugPage({ problem: initialProblem, onBack, onSettings,
 
         {/* ── Right: editor ── */}
         <div className="debug-right">
-          <CodeEditor code={code} onChange={setCode} onReset={handleReset} />
+          <CodeEditor code={code} onChange={handleEdit} onReset={handleReset} readOnly={regenerating} />
           <div className="editor-footer">
             <div className="editor-footer-left">{footerStatus}</div>
             <div className="editor-footer-actions">
-              <button className="btn btn-primary" onClick={handleSubmit} disabled={running}>
+              <button className="btn btn-primary" onClick={handleSubmit} disabled={running || regenerating}>
                 {running
                   ? <><span className="spinner" style={{width:14,height:14,flexShrink:0}}/> Evaluare...</>
                   : <><span>▶</span> Submit</>

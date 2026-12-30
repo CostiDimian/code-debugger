@@ -1,15 +1,16 @@
-import { useState, memo } from "react";
-import { copyToClipboard } from "../utils/copy";
+import { memo } from "react";
+import { useCopy } from "../utils/useCopy";
 
 const CopyButton = memo(function CopyButton({ text, className = "" }) {
-  const [feedback, setFeedback] = useState("");
+  const [feedback, copy] = useCopy();
   return (
     <button
+      type="button"
       className={"copy-btn " + className}
-      onClick={e => { e.stopPropagation(); copyToClipboard(text, setFeedback); }}
+      onClick={() => copy(text)}
       title="Copiază"
     >
-      {feedback ? <span className="copy-ok">✓ {feedback}</span> : <span>⎘ Copiază</span>}
+      {feedback ? <span className="copy-ok">{feedback}</span> : <span>⎘ Copiază</span>}
     </button>
   );
 });

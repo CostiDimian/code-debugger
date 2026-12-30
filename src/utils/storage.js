@@ -1,58 +1,56 @@
-// ─── localStorage — user's generated (sabotaged) problem instances ─────────
-// Problem generation itself lives in problemService.js (real problems from
-// src/data/problems.json + Gemini sabotage). This file only persists the
-// instances a user has created between sessions.
+// ─── The user's exercises (sabotaged problem instances), in localStorage ────
 
 const KEY = "debugger_problems";
 
-// Each instance carries its own statement, examples, up to ~10 real tests,
-// correctCode and buggyCode — an unbounded history can exceed the browser's
-// localStorage quota (~5-10MB/origin) and make every future save throw.
-// Cap how many instances we keep; oldest ones fall off first.
+// Every exercise carries its statement, tests, both sources and a draft, so an
+// unbounded list would hit the browser's ~5 MB quota. The oldest go first.
 const MAX_PROBLEMS = 40;
 
-function isQuotaError(e) {
-  return e?.name === "QuotaExceededError" || e?.name === "NS_ERROR_DOM_QUOTA_REACHED" || e?.code === 22;
+const isQuotaError = (e) =>
+  e?.name === "QuotaExceededError" || e?.name === "NS_ERROR_DOM_QUOTA_REACHED" || e?.code === 22;
+
+export function getProblems() {
+  try {
+    const list = JSON.parse(localStorage.getItem(KEY));
+    return Array.isArray(list) ? list.filter((p) => p && p.id) : [];
+  } catch {
+    return [];
+  }
 }
 
-// Writes the array, pruning the oldest entries and retrying if the browser's
-// storage quota is exceeded, instead of letting the error bubble up and
-// block the user from generating/updating a problem.
-function writeProblems(arr) {
-  let a = arr;
-  for (let i = 0; i < 6; i++) {
+export const getProblem = (id) => getProblems().find((p) => p.id === id) || null;
+
+// Drops the oldest exercises until the list fits, but never `keepId` — the one
+// being written. Throws if even that one alone can't be stored.
+function writeProblems(list, keepId) {
+  const items = [...list];
+  for (;;) {
     try {
-      localStorage.setItem(KEY, JSON.stringify(a));
+      localStorage.setItem(KEY, JSON.stringify(items));
       return;
     } catch (e) {
-      if (!isQuotaError(e) || a.length <= 1) throw e;
-      a = a.slice(0, Math.max(1, Math.floor(a.length / 2)));
+      const victim = items.findLastIndex((p) => p.id !== keepId);
+      if (!isQuotaError(e) || victim === -1) throw e;
+      items.splice(victim, 1);
     }
   }
 }
 
-export const getProblems = () => {
-  try { return JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { return []; }
-};
-
-export const saveProblem = (p) => {
-  const a = getProblems();
-  a.unshift(p);
-  if (a.length > MAX_PROBLEMS) a.length = MAX_PROBLEMS;
-  writeProblems(a);
-  return p;
-};
-
-export const deleteProblem = (id) => writeProblems(getProblems().filter((p) => p.id !== id));
-
-export function updateProblem(id, upd) {
-  const a = getProblems();
-  const i = a.findIndex((p) => p.id === id);
-  if (i !== -1) {
-    a[i] = { ...a[i], ...upd };
-    writeProblems(a);
-  }
+export function saveProblem(problem) {
+  writeProblems([problem, ...getProblems()].slice(0, MAX_PROBLEMS), problem.id);
+  return problem;
 }
 
-// Single export — re-exported from categories so the whole app uses one source of truth
-export { KN_DIFFICULTIES as DIFFICULTIES } from "./categories.js";
+export function deleteProblem(id) {
+  writeProblems(getProblems().filter((p) => p.id !== id));
+}
+
+/** Merges changes into an exercise. Returns it, or null if it no longer exists. */
+export function updateProblem(id, changes) {
+  const list = getProblems();
+  const i = list.findIndex((p) => p.id === id);
+  if (i === -1) return null;
+  list[i] = { ...list[i], ...changes };
+  writeProblems(list, id);
+  return list[i];
+}

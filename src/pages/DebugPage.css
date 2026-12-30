@@ -458,6 +458,10 @@
   z-index: 1;
 }
 
+/* The textarea has a scrollbar and this layer doesn't: the extra room lets it
+   scroll as far, so the last lines stay under the caret. */
+.hl-layer { padding-bottom: 48px; }
+
 /* Textarea: transparent bg + text, sits on top */
 .code-editor {
   position: absolute;
@@ -908,5 +912,10 @@
 /* iOS zooms into any focused field under 16px; the gutter and highlight layer
    must share the textarea's size or the colored text drifts off the caret. */
 @media (max-width: 760px) and (pointer: coarse) {
+  .editor-gutter, .hl-layer, .code-editor { font-size: 16px; }
+}
+
+/* iOS zooms into focused fields under 16px. */
+@media (pointer: coarse) {
   .editor-gutter, .hl-layer, .code-editor { font-size: 16px; }
 }

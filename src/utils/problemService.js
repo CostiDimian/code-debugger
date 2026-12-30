@@ -7,7 +7,10 @@
 // real infoarena.ro problems + real grader tests, with the correct_code
 // verified on Judge0 before being saved.
 
-import { gemini } from "./gemini.js";
+import { geminiJson } from "./gemini.js";
+import { repairLineBreaks, stripComments } from "./cpp.js";
+import { JudgeError } from "./judge0.js";
+import { passesAllTests } from "./runner.js";
 import { saveProblem, updateProblem } from "./storage.js";
 
 export const ANY_CATEGORY = "any";
@@ -17,18 +20,23 @@ export const ANY_CATEGORY = "any";
 // the main bundle that every page load (and every phone) has to download.
 let catalogPromise = null;
 export function loadCatalog() {
-  catalogPromise ??= import("../data/problems.json").then((m) => m.default);
+  catalogPromise ??= import("../data/problems.json").then(
+    (m) => m.default,
+    () => {
+      catalogPromise = null; // don't cache a failed download — let the next call retry
+      throw new Error("Catalogul nu s-a putut încărca. Verifică conexiunea și reîncarcă pagina.");
+    }
+  );
   return catalogPromise;
 }
 
-export function pickRandomProblem(catalog, categoryId, excludeIds = []) {
+/** Random problem in the category, preferring ones not in `seenIds`. */
+export function pickRandomProblem(catalog, categoryId, seenIds = []) {
   const inCategory = categoryId === ANY_CATEGORY ? catalog : catalog.filter((p) => p.category === categoryId);
-  const pool = inCategory.filter((p) => !excludeIds.includes(p.id));
-  const fallbackPool = pool.length ? pool : inCategory;
-  if (!fallbackPool.length) {
-    throw new Error(`Nicio problemă offline pentru categoria "${categoryId}". Rulează scripts/fetchProblems.js.`);
-  }
-  return fallbackPool[Math.floor(Math.random() * fallbackPool.length)];
+  if (!inCategory.length) throw new Error("Categoria asta nu are încă probleme.");
+  const unseen = inCategory.filter((p) => !seenIds.includes(p.id));
+  const pool = unseen.length ? unseen : inCategory;
+  return pool[Math.floor(Math.random() * pool.length)];
 }
 
 // ─── Sabotage rules per (type × difficulty) ─────────────────────────────────
@@ -111,125 +119,84 @@ Răspunde STRICT în JSON: { "sabotaged_code": "...", "bugs_summary": "scurt rez
 sabotaged_code trebuie să fie cod C++ complet, compilabil (cu excepția // TODO pentru complete/rewrite_lib).`;
 }
 
-// Defensive repair: the preprocessor requires each #include directive to end
-// at a real newline. Some models occasionally emit "#include <x> using namespace..."
-// on one line, which GCC rejects outright ("extra tokens at end of #include
-// directive" + "undefined reference to main"). Same issue for a same-line
-// "// comment }" — the // swallows everything to end of line, including the
-// closing brace, leaving the block unclosed. Both are always safe to fix:
-// a real newline is never wrong in either spot.
-function fixIncludeLineBreaks(code) {
-  let fixed = code.replace(/(#include\s*[<"][^>"\n]+[>"])[ \t]*(?=\S)/g, "$1\n");
-  fixed = fixed.replace(/(\/\/[^\n]*?)\}/g, "$1\n}");
-  return fixed;
-}
+const MAX_ATTEMPTS = 3;
 
-async function callSabotage(correctCode, problemType, difficulty, apiKey, feedback) {
-  const maxTokens = { easy: 3072, medium: 4096, hard: 6144 }[difficulty] || 4096;
-  const prompt = buildSabotagePrompt(correctCode, problemType, difficulty, feedback);
-  const raw = await gemini(apiKey, prompt, { schema: SABOTAGE_SCHEMA, temp: 0.5, maxTokens });
-  let parsed;
+// Why a generated exercise can't be used, or null if it's fine.
+async function findProblemWith(code, { correctCode, problemType, tests, checker }) {
+  if (!code.includes("#include")) return "codul nu e un program C++ complet.";
+  if (problemType !== "debug" && !code.includes("TODO")) return "lipsesc comentariile // TODO.";
   try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error("Gemini a returnat un JSON invalid la sabotaj.");
+    if (code.trim() === correctCode.trim() || (await passesAllTests(code, tests, checker))) {
+      return "codul trece în continuare toate testele — nu e stricat suficient.";
+    }
+  } catch (e) {
+    if (!(e instanceof JudgeError)) throw e;
+    // Judge unreachable: don't block the exercise on a check we can't make.
   }
-  if (!parsed.sabotaged_code || !parsed.sabotaged_code.includes("#include")) {
-    throw new Error("Gemini nu a returnat cod C++ valid la sabotaj.");
-  }
-  parsed.sabotaged_code = fixIncludeLineBreaks(parsed.sabotaged_code);
-  return parsed;
+  return null;
 }
 
-// Best-effort: for "debug" mode, confirm the sabotaged code actually fails
-// at least one real test on a real compiler, and retry once with feedback
-// if it doesn't. If Judge0 is unreachable, we skip verification rather than
-// block problem generation on it.
-async function verifySabotageFails(sabotagedCode, tests) {
-  try {
-    const { runTests } = await import("./runner.js");
-    const fakeProblem = { tests: tests.slice(0, 3), correctCode: sabotagedCode };
-    const results = await runTests(fakeProblem, sabotagedCode);
-    return results.some((r) => !r.passed) ? { ok: true } : { ok: false, reason: "codul sabotat a trecut toate testele — nu e stricat suficient." };
-  } catch {
-    // Compile error (fine for a sabotage) or Judge0 unreachable — accept as is.
-    return { ok: true };
-  }
-}
+// Sabotages the reference solution, retrying with feedback until the result is
+// a real exercise. Returns the fields that change from one sabotage to another.
+async function sabotage(source, apiKey, onStatus) {
+  const { correctCode, problemType, difficulty } = source;
+  let feedback = "";
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    onStatus(attempt === 1 ? "Se generează" : `Se generează din nou (${attempt}/${MAX_ATTEMPTS})`);
+    const reply = await geminiJson(apiKey, buildSabotagePrompt(correctCode, problemType, difficulty, feedback), {
+      schema: SABOTAGE_SCHEMA, maxTokens: 8192,
+    });
+    let code = repairLineBreaks(reply.sabotaged_code || "");
+    if (problemType === "debug") code = stripComments(code);
 
-export async function sabotageProblem(catalogProblem, problemType, difficulty, apiKey, onStatus = () => {}) {
-  if (!apiKey?.trim()) throw new Error("Token Gemini lipsă. Adaugă-l în Settings.");
-
-  onStatus("Se sabotează soluția cu AI...");
-  let result = await callSabotage(catalogProblem.correct_code, problemType, difficulty, apiKey);
-
-  if (problemType === "debug") {
-    onStatus("Se verifică sabotajul pe compilator...");
-    const verdict = await verifySabotageFails(result.sabotaged_code, catalogProblem.tests);
-    if (!verdict.ok) {
-      onStatus("Sabotaj insuficient — reîncerc...");
-      result = await callSabotage(catalogProblem.correct_code, problemType, difficulty, apiKey, verdict.reason);
+    onStatus("Se verifică pe compilator");
+    feedback = await findProblemWith(code, source);
+    if (!feedback) {
+      return { buggyCode: code, bugsSummary: reply.bugs_summary || "", hints: (reply.hints || []).filter(Boolean) };
     }
   }
-
-  const problem = {
-    id: `${catalogProblem.id}-${Date.now()}`,
-    sourceId: catalogProblem.id,
-    sourceUrl: catalogProblem.sourceUrl,
-    sourceLicense: catalogProblem.sourceLicense,
-    title: catalogProblem.title,
-    statement: catalogProblem.statement,
-    inputSpec: catalogProblem.inputSpec,
-    outputSpec: catalogProblem.outputSpec,
-    constraints: catalogProblem.constraints,
-    examples: catalogProblem.examples,
-    tests: catalogProblem.tests,
-    verification: catalogProblem.verification,
-    correctCode: catalogProblem.correct_code,
-    buggyCode: result.sabotaged_code,
-    bugsSummary: result.bugs_summary || "",
-    hints: result.hints || [],
-    category: catalogProblem.category,
-    difficulty,
-    problemType,
-    solved: false,
-    createdAt: new Date().toISOString(),
-  };
-  saveProblem(problem);
-  return problem;
+  throw new Error("Generarea nu a reușit. Încearcă din nou sau alege altă dificultate.");
 }
 
-export async function regenerateSabotage(apiKey, problem, onStatus = () => {}) {
-  if (!apiKey?.trim()) throw new Error("Token Gemini lipsă. Adaugă-l în Settings.");
-  if (!problem.correctCode) throw new Error("Lipsește soluția corectă originală — nu pot regenera.");
+export async function createExercise(catalogProblem, problemType, difficulty, apiKey, onStatus = () => {}) {
+  const { id, correct_code: correctCode, title, statement, inputSpec, outputSpec, constraints, examples,
+    tests, checker, verification, category, sourceUrl, sourceLicense } = catalogProblem;
+  const generated = await sabotage({ correctCode, problemType, difficulty, tests, checker }, apiKey, onStatus);
+  return saveProblem({
+    id: `${id}-${Date.now()}`, sourceId: id, sourceUrl, sourceLicense,
+    title, statement, inputSpec, outputSpec, constraints, examples, tests, checker, verification,
+    category, correctCode, ...generated, difficulty, problemType,
+    solved: false, createdAt: new Date().toISOString(),
+  });
+}
 
-  onStatus("Se regenerează sabotajul...");
-  let result = await callSabotage(problem.correctCode, problem.problemType, problem.difficulty, apiKey);
-
-  if (problem.problemType === "debug") {
-    onStatus("Se verifică sabotajul pe compilator...");
-    const verdict = await verifySabotageFails(result.sabotaged_code, problem.tests);
-    if (!verdict.ok) {
-      result = await callSabotage(problem.correctCode, problem.problemType, problem.difficulty, apiKey, verdict.reason);
-    }
-  }
-
-  const updated = { ...problem, buggyCode: result.sabotaged_code, bugsSummary: result.bugs_summary || "", hints: result.hints || [], solved: false };
-  updateProblem(problem.id, { buggyCode: updated.buggyCode, bugsSummary: updated.bugsSummary, hints: updated.hints, solved: false });
-  return updated;
+/** Replaces an exercise's sabotage with a new one. Returns the updated exercise. */
+export async function regenerateExercise(problem, apiKey, onStatus = () => {}) {
+  if (!problem.correctCode) throw new Error("Exercițiul nu are soluția de referință, deci nu poate fi regenerat.");
+  const changes = { ...(await sabotage(problem, apiKey, onStatus)), draft: null, solved: false };
+  return updateProblem(problem.id, changes) || { ...problem, ...changes };
 }
 
 // ─── Hints ──────────────────────────────────────────────────────────────────
 const HINT_SCHEMA = { type: "OBJECT", properties: { hint: { type: "STRING" } }, required: ["hint"] };
 
 export async function generateHint(problem, userCode, apiKey) {
-  if (!apiKey?.trim()) throw new Error("Token Gemini lipsă. Adaugă-l în Settings.");
   const prompt = `Analizezi codul C++ al unui student pentru problema "${problem.title}".
-Cerință: ${(problem.statement || "").slice(0, 250)}
-Cod student:\n${(userCode || "").slice(0, 600)}
+Cerință: ${(problem.statement || "").slice(0, 2000)}
+Date de ieșire: ${(problem.outputSpec || "").slice(0, 600)}
 
-Dă un HINT scurt (1-2 propoziții) care orientează studentul fără să dezvăluie direct bug-ul. Răspunde în română.`;
-  const raw = await gemini(apiKey, prompt, { schema: HINT_SCHEMA, temp: 0.5, maxTokens: 200 });
-  const parsed = JSON.parse(raw);
-  return parsed.hint || "Nu s-a putut genera un hint.";
+Codul studentului:
+\`\`\`cpp
+${(userCode || "").slice(0, 12000)}
+\`\`\`
+
+O soluție corectă, doar ca să compari (NU o cita și NU o menționa):
+\`\`\`cpp
+${(problem.correctCode || "").slice(0, 12000)}
+\`\`\`
+
+Dă un INDICIU scurt (1-2 propoziții) despre următorul lucru de reparat, care orientează studentul fără să-i dezvăluie direct greșeala sau corectura. Răspunde în română.`;
+  const { hint } = await geminiJson(apiKey, prompt, { schema: HINT_SCHEMA, maxTokens: 1024 });
+  if (!hint) throw new Error("Nu am primit niciun indiciu. Încearcă din nou.");
+  return hint;
 }

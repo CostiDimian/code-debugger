@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { getProblems, deleteProblem } from "../utils/storage";
 import { PROBLEM_TYPES, CF_CATEGORIES, KN_DIFFICULTIES } from "../utils/categories";
-import { loadCatalog, pickRandomProblem, sabotageProblem, ANY_CATEGORY } from "../utils/problemService";
+import { loadCatalog, pickRandomProblem, createExercise, ANY_CATEGORY } from "../utils/problemService";
+import { count } from "../utils/text";
 import "./ProblemsPage.css";
 
 const DIFF_ORDER = ["easy", "medium", "hard"];
@@ -10,7 +11,7 @@ const ANY_OPTION = { id: ANY_CATEGORY, name: "Orice categorie", icon: "🎲", de
 const CATEGORY_OPTIONS = [ANY_OPTION, ...CF_CATEGORIES];
 
 export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey }) {
-  const [problems, setProblems]                   = useState([]);
+  const [problems, setProblems]                   = useState(getProblems);
   const [generating, setGenerating]               = useState(false);
   const [genError, setGenError]                   = useState("");
   const [genStatus, setGenStatus]                 = useState("");
@@ -24,7 +25,6 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
   const [catalog, setCatalog]           = useState(null);
   const [catalogError, setCatalogError] = useState("");
 
-  useEffect(() => { setProblems(getProblems()); }, []);
   useEffect(() => { loadCatalog().then(setCatalog, e => setCatalogError(e.message)); }, []);
 
   useEffect(() => {
@@ -32,11 +32,14 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
       if (dropdownRef.current && !dropdownRef.current.contains(e.target))
         setShowCategoryPicker(false);
     };
+    const onKey = e => { if (e.key === "Escape") setShowCategoryPicker(false); };
     document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", handler);
+      document.removeEventListener("keydown", onKey);
+    };
   }, []);
-
-  useEffect(() => { setSelectedProblemId("random"); }, [selectedCategory]);
 
   const refresh = () => setProblems(getProblems());
 
@@ -56,14 +59,14 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
 
     try {
       const catalogProblem = selectedProblemId === "random"
-        ? pickRandomProblem(catalog, selectedCategory)
-        : catalogInCategory.find(p => p.id === selectedProblemId) || pickRandomProblem(catalog, selectedCategory);
+        ? pickRandomProblem(catalog, selectedCategory, problems.map(p => p.sourceId))
+        : catalogInCategory.find(p => p.id === selectedProblemId);
 
-      await sabotageProblem(catalogProblem, selectedType, selectedDifficulty, geminiKey, setGenStatus);
+      await createExercise(catalogProblem, selectedType, selectedDifficulty, geminiKey, setGenStatus);
       setProblems(getProblems());
       setGenStatus("");
     } catch (e) {
-      setGenError(e.message);
+      setGenError(e.name === "QuotaExceededError" ? "Browserul nu mai are spațiu. Șterge câteva probleme vechi." : e.message);
       setGenStatus("");
     }
 
@@ -75,6 +78,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
   };
 
   const cat = CATEGORY_OPTIONS.find(c => c.id === selectedCategory);
+  const amount = PROBLEM_TYPES.find(t => t.id === selectedType).amount;
 
   return (
     <div className="problems-page">
@@ -82,7 +86,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
 
       <header className="problems-header">
         <div className="header-left">
-          <button className="btn btn-ghost btn-sm" onClick={onBack}>← Back</button>
+          <button className="btn btn-ghost btn-sm" onClick={onBack}>← Înapoi</button>
           <div className="header-title">
             <span className="header-logo">[DBG]</span>
             <span className="header-sep">/</span>
@@ -90,7 +94,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
           </div>
         </div>
         <div className="header-right">
-          <span className="problems-count">{problems.length} probleme</span>
+          <span className="problems-count">{count(problems.length, "problemă", "probleme")}</span>
           <button className="btn btn-ghost btn-sm" onClick={onSettings}>⚙ Settings</button>
         </div>
       </header>
@@ -113,7 +117,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
               (CC BY-NC 2.5), iar soluția corectă e verificată pe compilator real. Gemini doar sabotează sursa corectă.
             </p>
 
-            {catalogError && <div className="gen-error">Nu am putut încărca catalogul: {catalogError}</div>}
+            {catalogError && <div className="gen-error">{catalogError}</div>}
             {catalog && catalog.length === 0 && (
               <div className="gen-error">
                 Catalogul local e gol. Rulează <code className="settings-code">python main.py</code> pentru a importa probleme reale de pe infoarena.ro.
@@ -124,25 +128,26 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
             <div className="gen-row">
               <div className="gen-row-label">Categorie</div>
               <div className="cat-dropdown-wrapper" ref={dropdownRef}>
-                <div className="category-select" onClick={() => setShowCategoryPicker(!showCategoryPicker)}>
+                <button type="button" className="category-select" onClick={() => setShowCategoryPicker(!showCategoryPicker)}
+                  disabled={generating} aria-expanded={showCategoryPicker}>
                   <span className="cat-icon">{cat?.icon}</span>
                   <span className="cat-name">{cat?.name}</span>
                   <span className="cat-arrow">{showCategoryPicker ? "▲" : "▼"}</span>
-                </div>
+                </button>
                 {showCategoryPicker && (
                   <div className="category-dropdown">
                     {CATEGORY_OPTIONS.map(c => {
-                      const count = countFor(c.id);
+                      const available = countFor(c.id);
                       return (
                         <button
                           key={c.id}
                           className={"cat-option" + (c.id === selectedCategory ? " active" : "")}
-                          onClick={() => { setSelectedCategory(c.id); setShowCategoryPicker(false); }}
-                          disabled={count === 0}
+                          onClick={() => { setSelectedCategory(c.id); setSelectedProblemId("random"); setShowCategoryPicker(false); }}
+                          disabled={available === 0}
                         >
                           <span className="cat-opt-icon">{c.icon}</span>
                           <div>
-                            <div className="cat-opt-name">{c.name} <span style={{ color: "var(--text3)", fontWeight: 400 }}>({count})</span></div>
+                            <div className="cat-opt-name">{c.name} <span style={{ color: "var(--text3)", fontWeight: 400 }}>({available})</span></div>
                             <div className="cat-opt-desc">{c.description}</div>
                           </div>
                         </button>
@@ -155,15 +160,16 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
 
             {/* Row 2: specific problem (optional) */}
             <div className="gen-row">
-              <div className="gen-row-label">Problemă</div>
+              <label className="gen-row-label" htmlFor="problem">Problemă</label>
               <select
+                id="problem"
                 className="problem-select"
                 value={selectedProblemId}
                 onChange={e => setSelectedProblemId(e.target.value)}
                 disabled={generating}
               >
                 <option value="random">
-                  {!catalog ? "Se încarcă catalogul…" : selectedCategory === ANY_CATEGORY ? "🎲 Aleatoriu" : "🎲 Aleatoriu din categorie"}
+                  {!catalog && !catalogError ? "Se încarcă catalogul…" : selectedCategory === ANY_CATEGORY ? "🎲 Aleatoriu" : "🎲 Aleatoriu din categorie"}
                 </option>
                 {catalogInCategory.map(p => (
                   <option key={p.id} value={p.id}>{p.title}</option>
@@ -187,7 +193,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
                       <span className="diff-pill-icon">{d.icon}</span>
                       <div className="diff-pill-body">
                         <span className="diff-pill-label">{d.label}</span>
-                        <span className="diff-pill-desc">{d.description}</span>
+                        <span className="diff-pill-desc">{amount[id]}</span>
                       </div>
                     </button>
                   );
@@ -223,7 +229,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
                 <span className="gen-summary-item">{cat?.icon} {cat?.name}</span>
                 <span className="gen-summary-sep">·</span>
                 <span className={"gen-summary-diff diff-" + selectedDifficulty}>
-                  {KN_DIFFICULTIES[selectedDifficulty]?.icon} {KN_DIFFICULTIES[selectedDifficulty]?.description}
+                  {KN_DIFFICULTIES[selectedDifficulty]?.icon} {amount[selectedDifficulty]}
                 </span>
                 {!geminiKey && (
                   <>
@@ -240,7 +246,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
                 disabled={generating || catalogInCategory.length === 0}
               >
                 {generating ? (
-                  <><span className="spinner" style={{ width: 14, height: 14, flexShrink: 0 }} /> {genStatus || "Se încarcă..."}</>
+                  <><span className="spinner" style={{ width: 14, height: 14, flexShrink: 0 }} /> {genStatus || "Se pregătește"}…</>
                 ) : (
                   <><span>⚡</span> Generează</>
                 )}
@@ -318,7 +324,7 @@ export default function ProblemsPage({ onDebug, onBack, onSettings, geminiKey })
                   <button className="btn btn-ghost btn-sm" onClick={() => onDebug(p)}>
                     Debug →
                   </button>
-                  <button className="btn btn-danger btn-sm" onClick={() => handleDelete(p.id)}>
+                  <button className="btn btn-danger btn-sm" title="Șterge problema" aria-label={"Șterge " + p.title} onClick={() => handleDelete(p.id)}>
                     ✕
                   </button>
                 </div>
