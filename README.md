@@ -72,7 +72,7 @@ The statement, examples and hints sit next to the editor.
 You need [Node.js](https://nodejs.org) 20 or newer and a free Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey).
 
 ```bash
-git clone https://github.com/constantyn-silvian/code-debugger.git
+git clone https://github.com/CostiDimian/code-debugger.git
 cd code-debugger
 npm install
 npm run dev
